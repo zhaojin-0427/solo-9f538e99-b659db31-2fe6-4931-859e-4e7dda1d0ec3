@@ -1,0 +1,4 @@
+# 经本地自测验证的稳定组合（Python 3.11）
+fastapi==0.115.14
+uvicorn[standard]==0.34.3
+pydantic==2.14.4
