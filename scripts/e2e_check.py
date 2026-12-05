@@ -57,6 +57,23 @@ def call(method: str, path: str, body=None):
             return exc.code, {"raw": raw}
 
 
+def ident(snap: dict) -> dict:
+    """领单快照/预告的可比对身份：两张票的工序键 + 压制工序键集合。"""
+    return {
+        "clamp": (snap.get("clamp") or {}).get("op_key"),
+        "rack": (snap.get("rack") or {}).get("op_key"),
+        "suppressed": sorted(x["op_key"] for x in snap.get("suppressed", [])),
+    }
+
+
+def claim(pid: str, r: int):
+    return call("POST", f"/api/plans/{pid}/rounds/{r}/claim")
+
+
+def report(pid: str, body: dict):
+    return call("POST", f"/api/plans/{pid}/reports", body)
+
+
 def wait_for_health(retries: int = 40) -> bool:
     for i in range(retries):
         try:
@@ -196,12 +213,130 @@ def main() -> int:
           all(state3["seam_states"][s] == "pending" for s in ("S4", "S5", "S6")),
           json.dumps(state3["seam_states"], ensure_ascii=False))
 
-    status, snap10 = call("POST", f"/api/plans/{pid3}/rounds/10/claim")
+    status, snap10 = claim(pid3, 10)
     suppressed = {s["seam_id"] for s in snap10.get("suppressed", [])} if status == 200 else set()
     check("停工后第10轮领单无新票且压制 S4 等",
           status == 200 and snap10.get("clamp") is None and snap10.get("rack") is None
           and "S4" in suppressed,
           f"status={status} suppressed={sorted(suppressed)}")
+
+    # 新修复核对：第 11-15 轮把 S4/S6/S5 的全部后续工序（含曾漏发的 S6#rack）压制
+    tail_expect = {
+        11: {"S4#keep"}, 12: {"S4#keep"}, 13: {"S6#set"},
+        14: {"S5#keep", "S6#rack"}, 15: {"S5#keep", "S6#rack"},
+    }
+    tail_ok = True
+    tail_detail = []
+    for rr, want in tail_expect.items():
+        st, snap = claim(pid3, rr)
+        got = {x["op_key"] for x in snap.get("suppressed", [])} if st == 200 else set()
+        ok = st == 200 and snap.get("clamp") is None and snap.get("rack") is None and got == want
+        tail_ok &= ok
+        tail_detail.append(f"r{rr}:{sorted(got)}")
+    check("停派后第11-15轮所有工序（含 S6 托架票）均压制且无票", tail_ok, "; ".join(tail_detail))
+
+    st, rep6 = report(pid3, {"round": 14, "seam_id": "S6", "result": "dry"})
+    check("对停派缝 S6 第14轮托架报干被 409 拒绝",
+          st == 409 and rep6.get("detail", {}).get("code") == "NO_DUE_REPORT"
+          and rep6["detail"].get("stopped_seam") is True,
+          f"status={st} code={rep6.get('detail', {}).get('code')}")
+    st, state3b = call("GET", f"/api/plans/{pid3}")
+    check("方案同时显示停派时整单预测15与在制收尾轮9",
+          state3b.get("halt_forecast_finish_round") == 15
+          and state3b.get("wip_forecast_finish_round") == 9
+          and state3b.get("stopped_seam_ids") == ["S4", "S5", "S6"],
+          f"haltF={state3b.get('halt_forecast_finish_round')} "
+          f"wipF={state3b.get('wip_forecast_finish_round')} stopped={state3b.get('stopped_seam_ids')}")
+    st, replay9 = claim(pid3, 9)
+    check("重领旧轮次(第9轮)返回原 continue 托架票",
+          st == 200 and replay9.get("replay") is True
+          and replay9["rack"]["op_key"] == "S2#rack" and replay9["rack"]["due_round"] == 9,
+          json.dumps(replay9.get("rack"), ensure_ascii=False))
+
+    # --------------------------------------------- 试四：开单即停（极限赶工）全轮停派
+    print("\n-- 试四：开单即停 rush-beyond-cap（deadline=10,cap=3，基线最优11）逐轮领单 --")
+    pid4 = plan3b["plan_id"]
+    check("开单即停方案初始 status=halted/halt_round=0",
+          plan3b.get("status") == "halted" and plan3b.get("halt_round") == 0,
+          f"status={plan3b.get('status')} halt_round={plan3b.get('halt_round')}")
+    creation_supp: set[str] = set()
+    creation_preview_ok = True
+    for rr in range(1, 12):
+        st, snap = claim(pid4, rr)
+        if st != 200 or snap.get("clamp") is not None or snap.get("rack") is not None:
+            creation_preview_ok = False
+        creation_supp.update(x["op_key"] for x in snap.get("suppressed", []))
+        gst, gstate = call("GET", f"/api/plans/{pid4}")
+        if rr < 11 and gst == 200:
+            nst, nsnap = claim(pid4, rr + 1)
+            # 上一行已正式领 rr+1；下一轮循环会走 replay，这里直接比对预告身份
+            creation_preview_ok &= ident(gstate["next_round_preview"]) == ident(nsnap)
+    check("开单即停第1-11轮 clamp/rack 均无票且预告与实际领票一致", creation_preview_ok)
+    check("开单即停压制名单覆盖全部9道工序且含 S2/S4/S6 的 rack",
+          {"S2#rack", "S4#rack", "S6#rack", "S2#set", "S4#set", "S6#set",
+           "S1#keep", "S3#keep", "S5#keep"} <= creation_supp,
+          f"suppressed_ops={sorted(creation_supp)}")
+    st, rep = report(pid4, {"round": 6, "seam_id": "S2", "result": "dry"})
+    check("开单即停后对 S2 托架报干被拒（修复前会误报干透）",
+          st == 409 and rep.get("detail", {}).get("stopped_seam") is True,
+          f"status={st} body={json.dumps(rep, ensure_ascii=False)[:160]}")
+    st, cstate = call("GET", f"/api/plans/{pid4}")
+    check("开单即停查询字段：整单预测11、在制收尾轮为空、6缝全停派、无报工",
+          cstate.get("halt_forecast_finish_round") == 11
+          and cstate.get("wip_forecast_finish_round") is None
+          and len(cstate.get("stopped_seam_ids", [])) == 6
+          and cstate.get("reports") == []
+          and all(v == "pending" for v in cstate["seam_states"].values()),
+          f"haltF={cstate.get('halt_forecast_finish_round')} wipF={cstate.get('wip_forecast_finish_round')}")
+
+    # ----------------------------- 试五：夹固票延期 -> 托架接力（提前/顺延转托）后关闭
+    print("\n-- 试五：transfer-delay 第4轮 S2 夹固延期3，夹具腾出后第8轮才领托架新票 --")
+    st, plan5 = call("POST", "/api/plans", req_by_key["transfer-delay"])
+    pid5 = plan5["plan_id"]
+    for rr in (1, 2):
+        claim(pid5, rr)
+    s3 = claim(pid5, 3)[1]
+    check("试五第3轮领 S1 留夹票", s3.get("clamp", {}).get("seam_id") == "S1")
+    report(pid5, {"round": 3, "seam_id": "S1", "result": "dry"})
+    s4 = claim(pid5, 4)[1]
+    check("试五第4轮领 S2 夹固票", s4.get("clamp", {}).get("op_key") == "S2#set")
+    st, rep4 = report(pid5, {"round": 4, "seam_id": "S2", "result": "delay", "delay_rounds": 3})
+    check("夹固延期回包触发停派且给出两个预测轮次",
+          st == 200 and rep4.get("status") == "halted" and rep4.get("halt_round") == 4
+          and rep4.get("halt_forecast_finish_round") == 15
+          and rep4.get("wip_forecast_finish_round") == 9,
+          f"status={rep4.get('status')} haltF={rep4.get('halt_forecast_finish_round')} "
+          f"wipF={rep4.get('wip_forecast_finish_round')}")
+    preview_r5 = rep4["next_round_tickets_preview"]
+    for rr in (5, 6, 7):
+        st, snap = claim(pid5, rr)
+        if rr == 5:
+            check("第4轮报工后的第5轮预告与实际领票一致", ident(preview_r5) == ident(snap))
+        check(f"试五第{rr}轮 S2 夹固 continue 续占原夹具（due=7）",
+              snap.get("clamp", {}).get("op_key") == "S2#set"
+              and snap["clamp"].get("kind") == "continue" and snap["clamp"].get("due_round") == 7,
+              json.dumps(snap.get("clamp"), ensure_ascii=False))
+    st, rep7 = report(pid5, {"round": 7, "seam_id": "S2", "result": "dry"})
+    check("第7轮夹固报干计入1次转托", st == 200 and rep7.get("transfers_done") == 1)
+    preview_r8 = rep7["next_round_tickets_preview"]
+    st, s8 = claim(pid5, 8)
+    check("第8轮预告与实际领票一致（S2 托架新票 + S3 压制并存）",
+          ident(preview_r8) == ident(s8),
+          f"preview={ident(preview_r8)} claim={ident(s8)}")
+    check("夹具腾出后在制 S2 领出托架新票(8-9)且 S3#keep 被压制",
+          s8.get("rack", {}).get("op_key") == "S2#rack" and s8["rack"].get("kind") == "new"
+          and (s8["rack"].get("start_round"), s8["rack"].get("due_round")) == (8, 9)
+          and s8.get("clamp") is None
+          and {x["op_key"] for x in s8.get("suppressed", [])} == {"S3#keep"},
+          json.dumps({"rack": s8.get("rack"), "supp": s8.get("suppressed")}, ensure_ascii=False)[:220])
+    s9 = claim(pid5, 9)[1]
+    check("第9轮 S2 托架 continue 到期9",
+          s9.get("rack", {}).get("kind") == "continue" and s9["rack"].get("due_round") == 9)
+    st, rep9 = report(pid5, {"round": 9, "seam_id": "S2", "result": "dry"})
+    check("最后一道在制缝报干透 -> 方案 closed（仍有 S3-S6 未开工）",
+          st == 200 and rep9.get("status") == "closed"
+          and rep9.get("stopped_seam_ids") == ["S3", "S4", "S5", "S6"],
+          f"status={rep9.get('status')} stopped={rep9.get('stopped_seam_ids')}")
 
     # ------------------------------------------------------------ 接口校验
     print("\n-- 接口边界与错误码 --")

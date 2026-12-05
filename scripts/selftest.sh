@@ -46,5 +46,8 @@ for _ in $(seq 1 40); do
   sleep 1
 done
 
-echo "[selftest] == HTTP e2e =="
+echo "[selftest] == HTTP e2e（54 项断言）=="
 "$PY" scripts/e2e_check.py
+
+echo "[selftest] == 停派修复 /docs 同款演示（开单即停 + 中途停派收尾，31 项）=="
+"$PY" scripts/demo_halt_flows.py
